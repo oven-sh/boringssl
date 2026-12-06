@@ -910,11 +910,16 @@ func (ka *pskKeyAgreement) generateClientKeyExchange(config *Config, clientHello
 		return nil, nil, errors.New("tls: unexpected identity")
 	}
 
+	identity := config.PreSharedKeyIdentity
+	if config.Bugs.SendPreSharedKeyIdentity != "" {
+		identity = config.Bugs.SendPreSharedKeyIdentity
+	}
+
 	// Serialize the identity.
-	bytes := make([]byte, 2+len(config.PreSharedKeyIdentity))
-	bytes[0] = byte(len(config.PreSharedKeyIdentity) >> 8)
-	bytes[1] = byte(len(config.PreSharedKeyIdentity))
-	copy(bytes[2:], []byte(config.PreSharedKeyIdentity))
+	bytes := make([]byte, 2+len(identity))
+	bytes[0] = byte(len(identity) >> 8)
+	bytes[1] = byte(len(identity))
+	copy(bytes[2:], []byte(identity))
 
 	// Append the base key exchange's ClientKeyExchange.
 	otherSecret, baseCkx, err := ka.base.generateClientKeyExchange(config, clientHello, serverPublicKey)

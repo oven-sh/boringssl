@@ -3997,10 +3997,10 @@ OPENSSL_EXPORT const uint8_t *SSL_CREDENTIAL_get0_pre_shared_key_id(
 
 // PSK_MAX_IDENTITY_LEN is the maximum supported length of a TLS 1.2 PSK
 // identity, excluding the NUL terminator.
-#define PSK_MAX_IDENTITY_LEN 128
+#define PSK_MAX_IDENTITY_LEN 256
 
 // PSK_MAX_PSK_LEN is the maximum supported length of a TLS 1.2 pre-shared key.
-#define PSK_MAX_PSK_LEN 256
+#define PSK_MAX_PSK_LEN 512
 
 // SSL_CTX_set_psk_client_callback sets the callback to be called when TLS 1.2
 // PSK is negotiated on the client. This callback must be set to enable PSK
