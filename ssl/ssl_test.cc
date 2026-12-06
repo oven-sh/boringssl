@@ -9173,6 +9173,77 @@ TEST_P(SSLVersionTest, TicketSessionIDsMatch) {
   EXPECT_EQ(Bytes(SessionIDOf(client.get())), Bytes(SessionIDOf(server.get())));
 }
 
+TEST_P(SSLVersionTest, LongestPSK) {
+  if (is_tls13()) {
+    return;
+  }
+
+  static const std::string hint(256, 'h'), identity(256, 'i'), psk(512, 'k');
+
+  EXPECT_FALSE(
+      SSL_CTX_use_psk_identity_hint(server_ctx_.get(), (hint + "h").c_str()));
+  EXPECT_TRUE(ErrorsAreAndClear({{ERR_LIB_SSL, SSL_R_DATA_LENGTH_TOO_LONG}}));
+  ASSERT_TRUE(SSL_CTX_use_psk_identity_hint(server_ctx_.get(), hint.c_str()));
+
+  SSL_CTX_set_psk_client_callback(
+      client_ctx_.get(),
+      [](SSL *ssl, const char *peer_hint, char *out_identity,
+         unsigned max_identity_len, uint8_t *out_psk,
+         unsigned max_psk_len) -> unsigned {
+        EXPECT_STREQ(peer_hint, hint.c_str());
+        EXPECT_EQ(max_psk_len, psk.size());
+        if (OPENSSL_strlcpy(out_identity, identity.c_str(), max_identity_len) >=
+                max_identity_len ||
+            psk.size() > max_psk_len) {
+          return 0;
+        }
+        OPENSSL_memcpy(out_psk, psk.data(), psk.size());
+        return static_cast<unsigned>(psk.size());
+      });
+  SSL_CTX_set_psk_server_callback(
+      server_ctx_.get(),
+      [](SSL *ssl, const char *peer_identity, uint8_t *out_psk,
+         unsigned max_psk_len) -> unsigned {
+        EXPECT_STREQ(peer_identity, identity.c_str());
+        EXPECT_EQ(max_psk_len, psk.size());
+        if (psk.size() > max_psk_len) {
+          return 0;
+        }
+        OPENSSL_memcpy(out_psk, psk.data(), psk.size());
+        return static_cast<unsigned>(psk.size());
+      });
+  SSL_CTX_set_session_cache_mode(client_ctx_.get(), SSL_SESS_CACHE_BOTH);
+  SSL_CTX_set_session_cache_mode(server_ctx_.get(), SSL_SESS_CACHE_BOTH);
+
+  for (const char *cipher :
+       {"PSK-AES128-CBC-SHA", "ECDHE-PSK-AES128-CBC-SHA"}) {
+    SCOPED_TRACE(cipher);
+    ASSERT_TRUE(SSL_CTX_set_strict_cipher_list(client_ctx_.get(), cipher));
+    ASSERT_TRUE(SSL_CTX_set_strict_cipher_list(server_ctx_.get(), cipher));
+
+    bssl::UniquePtr<SSL_SESSION> session =
+        CreateClientSession(client_ctx_.get(), server_ctx_.get());
+    ASSERT_TRUE(session);
+
+    // The identity is part of the serialized session, and so of the ticket.
+    ASSERT_TRUE(SSL_SESSION_has_ticket(session.get()));
+    uint8_t *der;
+    size_t der_len;
+    ASSERT_TRUE(SSL_SESSION_to_bytes(session.get(), &der, &der_len));
+    bssl::UniquePtr<uint8_t> free_der(der);
+    session.reset(SSL_SESSION_from_bytes(der, der_len, client_ctx_.get()));
+    ASSERT_TRUE(session);
+
+    ClientConfig config;
+    config.session = session.get();
+    ASSERT_TRUE(Connect(config));
+    EXPECT_TRUE(SSL_session_reused(client_.get()));
+    EXPECT_TRUE(SSL_session_reused(server_.get()));
+    EXPECT_STREQ(SSL_get_psk_identity(client_.get()), identity.c_str());
+    EXPECT_STREQ(SSL_get_psk_identity(server_.get()), identity.c_str());
+  }
+}
+
 static void WriteHelloRequest(SSL *server) {
   // This function assumes TLS 1.2 with ChaCha20-Poly1305.
   ASSERT_EQ(SSL_version(server), TLS1_2_VERSION);

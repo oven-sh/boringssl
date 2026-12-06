@@ -240,6 +240,100 @@ func addTestForCipherSuite(suite testCipherSuite, ver tlsVersion, protocol proto
 	}
 }
 
+func addPSKLengthTests() {
+	longestPSK := strings.Repeat("0123456789abcdef", 512/16)
+	longestIdentity := strings.Repeat("ghijklmnopqrstuv", 256/16)
+
+	for _, suite := range testCipherSuites {
+		if !isPSKSuite(suite.name) {
+			continue
+		}
+		for _, protocol := range []protocol{tls, dtls} {
+			for _, ver := range allVersions(protocol) {
+				if ver.version >= VersionTLS13 || (ver.version < VersionTLS12 && isTLS12Only(suite.name)) {
+					continue
+				}
+				suffix := protocol.String() + "-" + ver.name + "-" + suite.name
+
+				// The shim uses the identity as the hint too.
+				flags := []string{"-psk", longestPSK, "-psk-identity", longestIdentity}
+				var bugs ProtocolBugs
+				if protocol == dtls {
+					// The key exchange messages do not fit in one packet.
+					flags = append(flags, "-mtu", "256")
+					bugs.MaxPacketLength = 256
+					bugs.MaxHandshakeRecordLength = 200
+				}
+				config := Config{
+					MinVersion:           ver.version,
+					MaxVersion:           ver.version,
+					CipherSuites:         []uint16{suite.id},
+					PreSharedKey:         []byte(longestPSK),
+					PreSharedKeyIdentity: longestIdentity,
+					Bugs:                 bugs,
+				}
+				testCases = append(testCases, testCase{
+					protocol:      protocol,
+					name:          "LongestPSK-Client-" + suffix,
+					config:        config,
+					flags:         flags,
+					resumeSession: true,
+				})
+				testCases = append(testCases, testCase{
+					testType:      serverTest,
+					protocol:      protocol,
+					name:          "LongestPSK-Server-" + suffix,
+					config:        config,
+					flags:         flags,
+					resumeSession: true,
+				})
+				if protocol == tls {
+					testCases = append(testCases, testCase{
+						name:        "LongestPSK-Renegotiate-" + suffix,
+						config:      config,
+						flags:       slices.Concat(flags, []string{"-renegotiate-freely", "-expect-total-renegotiations", "1"}),
+						renegotiate: 1,
+					})
+				}
+
+				testCases = append(testCases, testCase{
+					protocol: protocol,
+					name:     "PSKHintTooLong-" + suffix,
+					config: Config{
+						MinVersion:           ver.version,
+						MaxVersion:           ver.version,
+						CipherSuites:         []uint16{suite.id},
+						PreSharedKey:         []byte("secret"),
+						PreSharedKeyIdentity: longestIdentity + "w",
+					},
+					flags:              []string{"-psk", "secret"},
+					shouldFail:         true,
+					expectedError:      ":DATA_LENGTH_TOO_LONG:",
+					expectedLocalError: "remote error: handshake failure",
+				})
+				testCases = append(testCases, testCase{
+					testType: serverTest,
+					protocol: protocol,
+					name:     "PSKIdentityTooLong-" + suffix,
+					config: Config{
+						MinVersion:   ver.version,
+						MaxVersion:   ver.version,
+						CipherSuites: []uint16{suite.id},
+						PreSharedKey: []byte("secret"),
+						Bugs: ProtocolBugs{
+							SendPreSharedKeyIdentity: longestIdentity + "w",
+						},
+					},
+					flags:              []string{"-psk", "secret"},
+					shouldFail:         true,
+					expectedError:      ":DATA_LENGTH_TOO_LONG:",
+					expectedLocalError: "remote error: illegal parameter",
+				})
+			}
+		}
+	}
+}
+
 func addCipherSuiteTests() {
 	const bogusCipher = 0xfe00
 
@@ -375,6 +469,8 @@ func addCipherSuiteTests() {
 		},
 		flags: []string{"-psk", "secret"},
 	})
+
+	addPSKLengthTests()
 
 	// Test that clients enforce that the server-sent certificate and cipher
 	// suite match in TLS 1.2.

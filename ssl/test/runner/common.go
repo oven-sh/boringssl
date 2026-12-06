@@ -1961,6 +1961,10 @@ type ProtocolBugs struct {
 	// hint is empty.
 	AlwaysSendPreSharedKeyIdentityHint bool
 
+	// SendPreSharedKeyIdentity, if not empty, is the PSK identity the client
+	// sends instead of the configured one.
+	SendPreSharedKeyIdentity string
+
 	// TrailingKeyShareData, if true, causes the client key share list to
 	// include a trailing byte.
 	TrailingKeyShareData bool
