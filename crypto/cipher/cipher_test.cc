@@ -88,8 +88,18 @@ static const EVP_CIPHER *GetCipher(const std::string &name) {
     return EVP_aes_256_gcm();
   } else if (name == "AES-256-OFB") {
     return EVP_aes_256_ofb();
+  } else if (name == "ChaCha20-Poly1305") {
+    return EVP_chacha20_poly1305();
   }
   return nullptr;
+}
+
+// IsAEAD returns whether `cipher` is one of the deprecated AEADs exposed
+// through the `EVP_CIPHER` interface, which take additional data and produce an
+// authentication tag.
+static bool IsAEAD(const EVP_CIPHER *cipher) {
+  return EVP_CIPHER_mode(cipher) == EVP_CIPH_GCM_MODE ||
+         EVP_CIPHER_nid(cipher) == NID_chacha20_poly1305;
 }
 
 enum class Operation {
@@ -170,7 +180,7 @@ static void TestCipherAPI(const EVP_CIPHER *cipher, Operation op, bool padding,
       EVP_CIPHER_flags(cipher) & EVP_CIPH_FLAG_CUSTOM_CIPHER;
   Span<const uint8_t> in = encrypt ? plaintext : ciphertext;
   Span<const uint8_t> expected = encrypt ? ciphertext : plaintext;
-  bool is_aead = EVP_CIPHER_mode(cipher) == EVP_CIPH_GCM_MODE;
+  bool is_aead = IsAEAD(cipher);
 
   // Some `EVP_CIPHER`s take a variable-length key, and need to first be
   // configured with the key length, which requires configuring the cipher.
@@ -492,7 +502,7 @@ static void TestSizedAPIRangeChecks(const EVP_CIPHER *cipher, Operation op,
   bool encrypt = op == Operation::kEncrypt;
   Span<const uint8_t> in = encrypt ? plaintext : ciphertext;
   Span<const uint8_t> expected = encrypt ? ciphertext : plaintext;
-  bool is_aead = EVP_CIPHER_mode(cipher) == EVP_CIPH_GCM_MODE;
+  bool is_aead = IsAEAD(cipher);
 
   // Some `EVP_CIPHER`s take a variable-length key, and need to first be
   // configured with the key length, which requires configuring the cipher.
@@ -687,7 +697,7 @@ static void CipherFileTest(FileTest *t) {
   if (EVP_CIPHER_iv_length(cipher) > 0) {
     ASSERT_TRUE(t->GetBytes(&iv, "IV"));
   }
-  if (EVP_CIPHER_mode(cipher) == EVP_CIPH_GCM_MODE) {
+  if (IsAEAD(cipher)) {
     ASSERT_TRUE(t->GetBytes(&aad, "AAD"));
     ASSERT_TRUE(t->GetBytes(&tag, "Tag"));
   }
@@ -712,6 +722,95 @@ static void CipherFileTest(FileTest *t) {
 
 TEST(CipherTest, TestVectors) {
   FileTestGTest("crypto/cipher/test/cipher_tests.txt", CipherFileTest);
+}
+
+TEST(CipherTest, ChaCha20Poly1305Parameters) {
+  const EVP_CIPHER *cipher = EVP_chacha20_poly1305();
+  ASSERT_EQ(cipher, EVP_get_cipherbyname("chacha20-poly1305"));
+  ASSERT_EQ(cipher, EVP_get_cipherbynid(NID_chacha20_poly1305));
+  EXPECT_EQ(EVP_CIPHER_key_length(cipher), 32u);
+  EXPECT_EQ(EVP_CIPHER_iv_length(cipher), 12u);
+  EXPECT_EQ(EVP_CIPHER_block_size(cipher), 1u);
+
+  auto new_ctx = [&] {
+    UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+    EXPECT_TRUE(EVP_EncryptInit_ex(ctx.get(), cipher, /*engine=*/nullptr,
+                                   /*key=*/nullptr, /*iv=*/nullptr));
+    return ctx;
+  };
+
+  // RFC 8439 fixes the nonce at 96 bits.
+  for (int nonce_len : {0, 1, 8, 11, 13, 24}) {
+    SCOPED_TRACE(nonce_len);
+    UniquePtr<EVP_CIPHER_CTX> ctx = new_ctx();
+    EXPECT_FALSE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN,
+                                     nonce_len, nullptr));
+    ERR_clear_error();
+  }
+  UniquePtr<EVP_CIPHER_CTX> ctx = new_ctx();
+  ASSERT_TRUE(
+      EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr));
+  int ivlen = 0;
+  ASSERT_TRUE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GET_IVLEN, 0, &ivlen));
+  EXPECT_EQ(ivlen, 12);
+
+  // The tag is at most 16 bytes, and cannot be supplied when encrypting.
+  for (int tag_len : {0, 17, 32}) {
+    SCOPED_TRACE(tag_len);
+    EXPECT_FALSE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, tag_len,
+                                     nullptr));
+    ERR_clear_error();
+  }
+  ASSERT_TRUE(
+      EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, 12, nullptr));
+  uint8_t tag[16] = {0};
+  EXPECT_FALSE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, 16, tag));
+  ERR_clear_error();
+
+  // Only a 32-byte key is accepted.
+  for (unsigned key_len : {16u, 24u, 31u, 33u}) {
+    SCOPED_TRACE(key_len);
+    EXPECT_FALSE(EVP_CIPHER_CTX_set_key_length(ctx.get(), key_len));
+    ERR_clear_error();
+  }
+  EXPECT_TRUE(EVP_CIPHER_CTX_set_key_length(ctx.get(), 32));
+}
+
+// Decrypting without supplying a tag must fail rather than release
+// unauthenticated plaintext.
+TEST(CipherTest, ChaCha20Poly1305DecryptWithoutTag) {
+  uint8_t key[32] = {0}, nonce[12] = {0};
+  UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  ASSERT_TRUE(EVP_DecryptInit_ex(ctx.get(), EVP_chacha20_poly1305(),
+                                 /*engine=*/nullptr, key, nonce));
+
+  uint8_t out[8];
+  int out_len;
+  const uint8_t ciphertext[8] = {0};
+  ASSERT_TRUE(EVP_DecryptUpdate(ctx.get(), out, &out_len, ciphertext,
+                                sizeof(ciphertext)));
+  EXPECT_EQ(out_len, static_cast<int>(sizeof(ciphertext)));
+  EXPECT_FALSE(EVP_DecryptFinal_ex(ctx.get(), out, &out_len));
+  // An authentication failure leaves the error queue clean, so that callers can
+  // tell it apart from an internal error.
+  EXPECT_EQ(ERR_peek_error(), 0u);
+}
+
+// Additional data must precede the ciphertext, as RFC 8439 hashes it first.
+TEST(CipherTest, ChaCha20Poly1305AADAfterCiphertext) {
+  uint8_t key[32] = {0}, nonce[12] = {0};
+  UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  ASSERT_TRUE(EVP_EncryptInit_ex(ctx.get(), EVP_chacha20_poly1305(),
+                                 /*engine=*/nullptr, key, nonce));
+
+  uint8_t out[8];
+  int out_len;
+  const uint8_t plaintext[8] = {0};
+  ASSERT_TRUE(EVP_EncryptUpdate(ctx.get(), out, &out_len, plaintext,
+                                sizeof(plaintext)));
+  const uint8_t aad[4] = {0};
+  EXPECT_FALSE(EVP_CipherUpdateAAD(ctx.get(), aad, sizeof(aad)));
+  ERR_clear_error();
 }
 
 TEST(CipherTest, CAVP_AES_128_CBC) {
@@ -784,6 +883,171 @@ TEST(CipherTest, WycheproofAESCBC) {
                              /*padding=*/true, key, iv, msg, ct, /*aad=*/{},
                              /*tag=*/{});
                 });
+}
+
+// A nonce is good for one message. Once `EVP_CipherFinal_ex` has run, the
+// context must be given a new one before it processes anything else.
+TEST(CipherTest, ChaCha20Poly1305NoReuseAfterFinal) {
+  static const uint8_t kKey[32] = {1};
+  static const uint8_t kNonce[12] = {2};
+  static const uint8_t kPlaintext[32] = {3};
+  uint8_t out[sizeof(kPlaintext)], tag[16];
+  int len;
+
+  UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+  ASSERT_TRUE(ctx);
+  ASSERT_TRUE(EVP_EncryptInit_ex(ctx.get(), EVP_chacha20_poly1305(), nullptr,
+                                 kKey, kNonce));
+  ASSERT_TRUE(
+      EVP_EncryptUpdate(ctx.get(), out, &len, kPlaintext, sizeof(kPlaintext)));
+  ASSERT_TRUE(EVP_EncryptFinal_ex(ctx.get(), out, &len));
+  ASSERT_TRUE(
+      EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG, sizeof(tag), tag));
+
+  EXPECT_FALSE(
+      EVP_EncryptUpdate(ctx.get(), out, &len, kPlaintext, sizeof(kPlaintext)));
+  EXPECT_FALSE(EVP_EncryptUpdate(ctx.get(), nullptr, &len, kPlaintext,
+                                 sizeof(kPlaintext)));
+  EXPECT_FALSE(EVP_EncryptFinal_ex(ctx.get(), out, &len));
+  ERR_clear_error();
+
+  // The key is kept, so a new nonce alone starts the next message.
+  ASSERT_TRUE(EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, nullptr, kNonce));
+  ASSERT_TRUE(
+      EVP_EncryptUpdate(ctx.get(), out, &len, kPlaintext, sizeof(kPlaintext)));
+  ASSERT_TRUE(EVP_EncryptFinal_ex(ctx.get(), out, &len));
+  uint8_t tag2[16];
+  ASSERT_TRUE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG,
+                                  sizeof(tag2), tag2));
+  EXPECT_EQ(Bytes(tag), Bytes(tag2));
+}
+
+TEST(CipherTest, WycheproofChaCha20Poly1305) {
+  FileTestGTest("third_party/wycheproof_testvectors/chacha20_poly1305_test.txt",
+                [](FileTest *t) {
+                  t->IgnoreInstruction("keySize");
+                  t->IgnoreInstruction("tagSize");
+                  std::string iv_size;
+                  ASSERT_TRUE(t->GetInstruction(&iv_size, "ivSize"));
+
+                  std::vector<uint8_t> key, iv, msg, ct, aad, tag;
+                  ASSERT_TRUE(t->GetBytes(&key, "key"));
+                  ASSERT_TRUE(t->GetBytes(&iv, "iv"));
+                  ASSERT_TRUE(t->GetBytes(&msg, "msg"));
+                  ASSERT_TRUE(t->GetBytes(&ct, "ct"));
+                  ASSERT_TRUE(t->GetBytes(&aad, "aad"));
+                  ASSERT_TRUE(t->GetBytes(&tag, "tag"));
+                  WycheproofResult result;
+                  ASSERT_TRUE(GetWycheproofResult(t, &result));
+
+                  const EVP_CIPHER *cipher = EVP_chacha20_poly1305();
+                  if (atoi(iv_size.c_str()) != 96) {
+                    // Only the 96-bit nonce of RFC 8439 is accepted.
+                    ASSERT_FALSE(result.IsValid());
+                    UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+                    ASSERT_TRUE(ctx);
+                    ASSERT_TRUE(EVP_DecryptInit_ex(ctx.get(), cipher, nullptr,
+                                                   nullptr, nullptr));
+                    EXPECT_FALSE(EVP_CIPHER_CTX_ctrl(
+                        ctx.get(), EVP_CTRL_AEAD_SET_IVLEN,
+                        static_cast<int>(iv.size()), nullptr));
+                    ERR_clear_error();
+                    return;
+                  }
+
+                  TestCipher(cipher,
+                             result.IsValid() ? Operation::kBoth
+                                              : Operation::kInvalidDecrypt,
+                             /*padding=*/false, key, iv, msg, ct, aad, tag);
+                });
+}
+
+// Node's and Bun's crypto.createCipheriv() configure a cipher in two steps and
+// set the tag length before the key, and createDecipheriv() may only learn the
+// tag after the ciphertext. (RFC 8439, section 2.8.2)
+TEST(CipherTest, ChaCha20Poly1305NodeCallSequence) {
+  std::vector<uint8_t> key, iv, aad, pt, ct, tag;
+  ASSERT_TRUE(DecodeHex(
+      &key,
+      "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"));
+  ASSERT_TRUE(DecodeHex(&iv, "070000004041424344454647"));
+  ASSERT_TRUE(DecodeHex(&aad, "50515253c0c1c2c3c4c5c6c7"));
+  ASSERT_TRUE(DecodeHex(&pt,
+                        "4c616469657320616e642047656e746c656d656e206f6620746865"
+                        "20636c617373206f6620"
+                        "2739393a204966204920636f756c64206f6666657220796f75206f"
+                        "6e6c79206f6e65207469"
+                        "7020666f7220746865206675747572652c2073756e73637265656e"
+                        "20776f756c6420626520"
+                        "69742e"));
+  ASSERT_TRUE(DecodeHex(&ct,
+                        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5"
+                        "a736ee62d63dbea45e8c"
+                        "a9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+                        "92ddbd7f2d778b8c9803"
+                        "aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e"
+                        "4b7a9de576d26586cec6"
+                        "4b6116"));
+  ASSERT_TRUE(DecodeHex(&tag, "1ae10b594f09e26a7e902ecbd0600691"));
+
+  const EVP_CIPHER *cipher = EVP_get_cipherbyname("chacha20-poly1305");
+  ASSERT_TRUE(cipher);
+
+  for (int tag_len : {16, 12, 8}) {
+    SCOPED_TRACE(tag_len);
+    for (bool encrypt : {true, false}) {
+      SCOPED_TRACE(encrypt);
+      UniquePtr<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
+      ASSERT_TRUE(ctx);
+      ASSERT_TRUE(EVP_CipherInit_ex(ctx.get(), cipher, nullptr, nullptr,
+                                    nullptr, encrypt));
+      ASSERT_TRUE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_IVLEN,
+                                      static_cast<int>(iv.size()), nullptr));
+      ASSERT_TRUE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG, tag_len,
+                                      nullptr));
+      ASSERT_TRUE(EVP_CIPHER_CTX_set_key_length(
+          ctx.get(), static_cast<unsigned>(key.size())));
+      ASSERT_TRUE(EVP_CipherInit_ex(ctx.get(), nullptr, nullptr, key.data(),
+                                    iv.data(), encrypt));
+
+      // setAAD().
+      int len;
+      ASSERT_TRUE(EVP_CipherUpdate(ctx.get(), nullptr, &len, aad.data(),
+                                   static_cast<int>(aad.size())));
+
+      // update(), split inside a ChaCha20 block.
+      const std::vector<uint8_t> &in = encrypt ? pt : ct;
+      const std::vector<uint8_t> &expected = encrypt ? ct : pt;
+      std::vector<uint8_t> out(in.size());
+      size_t out_len;
+      ASSERT_TRUE(EVP_CipherUpdate_ex(ctx.get(), out.data(), &out_len,
+                                      out.size(), in.data(), 70));
+      ASSERT_EQ(out_len, 70u);
+      ASSERT_TRUE(EVP_CipherUpdate_ex(ctx.get(), out.data() + 70, &out_len,
+                                      out.size() - 70, in.data() + 70,
+                                      in.size() - 70));
+      ASSERT_EQ(out_len, in.size() - 70);
+      EXPECT_EQ(Bytes(out), Bytes(expected));
+
+      uint8_t final_buf[EVP_MAX_BLOCK_LENGTH];
+      if (encrypt) {
+        ASSERT_TRUE(EVP_CipherFinal_ex2(ctx.get(), final_buf, &out_len,
+                                        sizeof(final_buf)));
+        EXPECT_EQ(out_len, 0u);
+        uint8_t got_tag[16];
+        ASSERT_TRUE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_GET_TAG,
+                                        tag_len, got_tag));
+        EXPECT_EQ(Bytes(got_tag, tag_len), Bytes(tag.data(), tag_len));
+      } else {
+        // setAuthTag() after the ciphertext.
+        ASSERT_TRUE(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_AEAD_SET_TAG,
+                                        tag_len, tag.data()));
+        ASSERT_TRUE(EVP_CipherFinal_ex2(ctx.get(), final_buf, &out_len,
+                                        sizeof(final_buf)));
+        EXPECT_EQ(out_len, 0u);
+      }
+    }
+  }
 }
 
 TEST(CipherTest, SHA1WithSecretSuffix) {
